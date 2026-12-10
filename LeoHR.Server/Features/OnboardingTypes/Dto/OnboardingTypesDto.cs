@@ -20,6 +20,8 @@ public record OnboardingTypesDto(
     List<OnboardingTypeDto> Types
 );
 
+public record TypeFlowDto(int FlowId, string FullName, DateOnly StartDate);
+
 public record SetTypeArchivedRequest(bool IsArchived);
 
 public record TypeTemplateSelectionDto(int TemplateId, bool IsEnabled);
