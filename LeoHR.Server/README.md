@@ -109,29 +109,41 @@ At our size it adds ceremony without value. Everything that isn't a feature slic
 ```csharp
 public interface IPromotionsService
 {
-    Task<List<PromotionDto>> GetAllAsync();
-    Task<PromotionDto> CreateAsync(CreatePromotionRequest request);
-    Task<PromotionDetailDto?> GetDetailAsync(int id);
-    Task<bool> ToggleStepAsync(int stepId, bool isDone);
+    Task<Result<PagedResult<PromotionDto>>> GetAll(PromotionFilterModel filter);
+    Task<Result<PromotionDto>> Create(CreatePromotionRequest request);
+    Task<Result<PromotionDetailDto>> GetDetail(int id);
 }
 ```
 
 ### `Features/Promotions/PromotionsService.cs`
 
+*(Simplified — the real service does more; the shape is what matters.)*
+
 ```csharp
 public class PromotionsService(LeoHrDbContext db, IEmployeeLookup employeeLookup)
     : IPromotionsService
 {
-    public async Task<List<PromotionDto>> GetAllAsync()
+    private const string ResourceName = "Promotion";
+
+    public async Task<Result<PagedResult<PromotionDto>>> GetAll(PromotionFilterModel filter)
     {
-        return await db.Promotions
+        IQueryable<PromotionEntity> query = db.Promotions.AsNoTracking();
+        int total = await query.CountAsync();
+        int size = filter.PageSize ?? 20;
+        List<PromotionDto> items = await query
+            .OrderByDescending(p => p.Id)
+            .Skip(((filter.PageNumber ?? 1) - 1) * size).Take(size)
             .Select(p => new PromotionDto(p.Id, p.FromRole, p.ToRole))
             .ToListAsync();
+        return new PagedResult<PromotionDto>(items, total);
     }
 
-    public async Task<PromotionDto> CreateAsync(CreatePromotionRequest req)
+    public async Task<Result<PromotionDto>> Create(CreatePromotionRequest req)
     {
-        var p = new Promotion { EmployeeId = req.EmployeeId, FromRole = req.FromRole, ToRole = req.ToRole };
+        if (await employeeLookup.GetByIdAsync(req.EmployeeId) is null)
+            return Result.Fail(new NotFoundError("Employee", req.EmployeeId));
+
+        var p = new PromotionEntity { EmployeeId = req.EmployeeId, FromRole = req.FromRole, ToRole = req.ToRole };
         db.Promotions.Add(p);
         await db.SaveChangesAsync();
         return new PromotionDto(p.Id, p.FromRole, p.ToRole);
@@ -158,29 +170,38 @@ public record CreatePromotionRequest(
 
 ```csharp
 [ApiController]
+[Authorize]
 [Route("api/[controller]")]
 public class PromotionsController(IPromotionsService service) : ControllerBase
 {
     [HttpGet]
-    public Task<List<PromotionDto>> GetAll() => service.GetAllAsync();
+    public async Task<ActionResult<PagedResult<PromotionDto>>> GetAll([FromQuery] PromotionFilterModel filter)
+    {
+        Result<PagedResult<PromotionDto>> result = await service.GetAll(filter);
+        return result.ToActionResult();
+    }
 
     [HttpPost]
-    public Task<PromotionDto> Create([FromBody] CreatePromotionRequest req) =>
-        service.CreateAsync(req);
+    [Authorize(Policy = nameof(Policies.Manage))]
+    public async Task<ActionResult<PromotionDto>> Create([FromBody] CreatePromotionRequest request)
+    {
+        Result<PromotionDto> result = await service.Create(request);
+        return result.ToActionResult();
+    }
 
     [HttpGet("{id:int}")]
-    public async Task<IActionResult> GetDetail(int id)
+    public async Task<ActionResult<PromotionDetailDto>> GetDetail(int id)
     {
-        var detail = await service.GetDetailAsync(id);
-        return detail is null ? NotFound() : Ok(detail);
+        Result<PromotionDetailDto> result = await service.GetDetail(id);
+        return result.ToActionResult();
     }
 }
 ```
 
 Rules:
 - One controller action per use case.
-- The action only calls the service and returns the result.
-- No business logic in controllers.
+- The action only calls the service and returns `result.ToActionResult()` — the error type picks the status code (§11).
+- No business logic in controllers, no `NotFound()` / `Ok()` decided by hand.
 
 ---
 
@@ -288,32 +309,36 @@ Suppose you need `POST /api/promotions/{id}/approve`.
 
 1. **Add method to interface** `Features/Promotions/IPromotionsService.cs`:
     ```csharp
-    Task<bool> ApproveAsync(int id, string approverComment);
+    Task<Result> Approve(int id, string approverComment);
     ```
-2. **Implement** in `PromotionsService.cs`:
+2. **Implement** in `PromotionsService.cs` — unknown id is a `NotFoundError`, a broken rule a `BusinessRuleError`:
     ```csharp
-    public async Task<bool> ApproveAsync(int id, string approverComment)
+    public async Task<Result> Approve(int id, string approverComment)
     {
-        var p = await db.Promotions.FindAsync(id);
-        if (p is null) return false;
+        PromotionEntity? p = await db.Promotions.FindAsync(id);
+        if (p is null) return Result.Fail(new NotFoundError(ResourceName, id));
+        if (p.Status != PromotionStatus.Ready) return Result.Fail(new BusinessRuleError("Only a ready promotion can be approved."));
+
         p.Approve(approverComment);
         await db.SaveChangesAsync();
-        return true;
+        return Result.Ok();
     }
     ```
 3. **Add controller action** in `PromotionsController.cs`:
     ```csharp
     [HttpPost("{id:int}/approve")]
-    public async Task<IActionResult> Approve(int id, [FromBody] ApprovePromotionRequest req)
+    [Authorize(Policy = nameof(Policies.Manage))]
+    public async Task<IActionResult> Approve(int id, [FromBody] ApprovePromotionRequest request)
     {
-        var ok = await service.ApproveAsync(id, req.Comment);
-        return ok ? NoContent() : NotFound();
+        Result result = await service.Approve(id, request.Comment);
+        return result.ToActionResult();
     }
     ```
 4. **Add the request DTO** in `Features/Promotions/Dto/`:
     ```csharp
     public record ApprovePromotionRequest([Required] string Comment);
     ```
+5. **Run** and test. No DI changes needed — the service is already registered.
 
 ---
 
@@ -343,7 +368,6 @@ export enum Technology {
 ```
 
 **That's it.** After redeploy the new technology appears automatically in the tab bar and the modal dropdown. An admin can then create criteria rows for it — no further code changes needed.
-5. **Run** and test. No DI changes needed — the service is already registered.
 
 ---
 
@@ -363,25 +387,50 @@ Auth: the `Integrations` policy (scope `leohr.integrations`). Slice: `Features/N
 
 Returns `202 Accepted` with no body. A repeated call sends a repeated email (no deduplication). It fails with
 `404` for an unknown employee, and with `400` when a required parameter is missing or longer than 4000 characters.
-If the email can't be sent (the template is missing, or SMTP is down) it returns `400` with a generic message and logs an error.
+If the email can't be sent it logs an error and returns `503` when the mail server is unreachable (worth a retry),
+otherwise (e.g. the template is missing) `400` with a generic message.
 
 Supported `eventType` values (also visible in the OpenAPI document):
 
 | `eventType` | Email | Recipients | `parameters` |
 |---|---|---|---|
-| `EnglishLevelChanged` with `parameters` | `english_level_changed` (HTML) | To: the employee, CC: their HR manager | `currentLevel` (required), `previousLevel`, `strengths`, `improvementAreas` |
-| `EnglishLevelChanged` without `parameters` | `employee_event` | The employee's HR manager | — |
+| `EnglishLevelChanged` | `english_level_changed` (HTML) | To: the employee, CC: their HR manager | `currentLevel` (required — without it `400`), `previousLevel`, `strengths`, `improvementAreas` |
 | `EnglishGroupAssigned` | `english_group_assigned` (HTML) | The employee only | `groupName`, `schedule`, `sessionsPerWeek` (all required) |
 
-- `{employeeName}` comes from the Employee API, not from the caller. Every parameter value is HTML-encoded.
+- `{employeeName}` comes from the Employee API, not from the caller. In the English (HTML) emails every parameter value is HTML-encoded.
 - `strengths` and `improvementAreas` are lists, one item per line (`\n`); LeoHR renders each as a `<ul>`. An empty level shows as `-`.
-- When the HR manager of an `EnglishLevelChanged` employee is missing, has no email, or matches several active employees
-  by name, the email goes to the employee without CC and a warning is logged.
-- The generic `employee_event` email (parameters `{employeeName}`, `{eventType}`, `{eventDescription}`) fails with `400`
-  when the employee has no HR manager, the HR manager's email isn't found, or the name matches several active employees.
+- The HR manager is resolved by id (see "Email recipients" below). When it doesn't resolve, an `EnglishLevelChanged`
+  email goes to the employee without CC and a warning is logged.
+- The generic `employee_event` email (plain text, parameters `{employeeName}`, `{eventType}`, `{eventDescription}`,
+  not HTML-encoded) is the fallback for an event type without its own email — none today. Its only To recipient is
+  the HR manager, so it fails with `400` when the HR manager doesn't resolve.
 
 All templates live in `email_templates` and HR can edit them. To add an event type, add a value to `EmployeeEventType` and
 a row to the table above; it uses the generic `employee_event` email unless `NotificationsService` gives it its own.
+
+### The English app (`leo-english-blazor`) sends no email itself
+
+It reports `EnglishLevelChanged` / `EnglishGroupAssigned` here and LeoHR sends every English email (IPR-4091):
+
+- It calls LeoHR once, after its own save, with no retry — if LeoHR is down, that email is lost.
+- It sends plain text; LeoHR builds all the HTML. A cleared level is sent as `"-"`, empty optional values are omitted.
+- A new English email = a new `EmployeeEventType` + template here, not code in the English app.
+- Release order: LeoHR first, then the English app — otherwise its new events fail with `400`.
+- "The email never came": search the LeoHR log for the employee id — `Employee event ... could not be emailed`,
+  `Failed to send email ... with subject ...`, or the recipient warnings below.
+
+### Email recipients (`Shared/Email/EmailService`)
+
+Managers are found by Employee API id, never by name (IPR-4126). The Employee API returns `managerId` / `hrManagerId`
+itself and leaves the id empty when the manager's name is ambiguous, so LeoHR has no namesake check of its own.
+
+- `ManagerId` / `HrManagerId` flow `EmployeeJson` → `ApiEmployee` → `EmployeeRef`; `EmailService` resolves them with
+  `IEmployeeLookup.GetByIdAsync`, which returns **active employees only** — a manager who has left is not emailed.
+- An unresolved role (no id, or a leaver) is dropped with the warning
+  `Email {TemplateId} for employee {EmployeeId} is sent without {Role}: no active person found`. If no To recipient
+  is left, it logs `... not sent: no To recipient resolved` and the send fails with `400`.
+- Names are kept only for display, filters and the promotion's `HrManager` snapshot; the old name lookups are gone.
+- Known gap, accepted: a renamed manager is still missed, because the HR spreadsheet behind the Employee API keeps the old name.
 
 ---
 
@@ -428,9 +477,68 @@ If/when validation becomes too complex for attributes, we'll consider FluentVali
 
 ## 11. Error handling
 
-- Throw domain-meaningful exceptions (`NotFoundException`, `FeatureDisabledException`, etc.).
-- A global exception middleware (in `Shared/`) translates them to proper HTTP responses.
-- Services return plain result types or `bool` for found/not-found flags — controllers decide the HTTP shape.
+Services don't throw for expected failures; they return a **FluentResults** `Result` / `Result<T>` with a typed
+error, and the controller calls `.ToActionResult()` (`Shared/Extensions/ResultExtensions.cs`):
+
+| Error | Status |
+|---|---|
+| `NotFoundError` | 404 |
+| `ForbiddenError` | 403 |
+| `DuplicateResourceError` | 409, body `errorCode: DUPLICATE_RESOURCE` — the same on every endpoint |
+| `ServiceUnavailableError` | 503 — a dependency is down (e.g. the mail server); the caller may retry |
+| anything else (`BusinessRuleError`) | 400 |
+
+A rule that only looks like a duplicate (`OverallActiveSubmittedOnce`, `AlreadyCompletedInLevel`) stays a 400
+`BusinessRuleError`. Don't add a separate conflict/in-use error class: IPR-4026 added `ConflictError` for one
+endpoint, duplicates then returned 409 in one place and 400 elsewhere, and IPR-4040 removed it.
+
+---
+
+## Feature notes (non-obvious behaviour)
+
+### Activity carry-over: `CarriedFromPromotionId` has two meanings
+
+`EmployeeActivityEntity.CarriedFromPromotionId` is set by two writers in `PromotionActivitiesService`; the code
+comments describe only the first:
+
+- **Carry-over clone** — `AddCarryOverAsync` copies surplus points onto the next promotion as a new, always `Approved` row.
+- **Adopted pending activity** — `AdoptOrphanedAsync` moves the employee's `SelfReported` activity from a finished
+  promotion to the new one and sets the flag too, so the promotion page lists it as carried
+  (`PromotionMapper` maps `IsCarriedOver` from the flag).
+
+Consequences:
+
+- Reads that filter `CarriedFromPromotionId == null` (e.g. the employee's own list in `EmployeeActivitiesService`)
+  also hide adopted activities.
+- To exclude only clones, check the status as well — clones are never `SelfReported` or `Planned`. An adopted
+  activity that was approved later is `Approved` with the flag set, so status can't tell it from a clone. Don't block
+  write paths on the flag alone; that blocks adopted activities by mistake (on 2026-10-16 an agent following the
+  "exclude clones" comments refused to reject an adopted activity). `RevertApprovalAsync` currently blocks on the flag alone.
+- A write that turns an adopted activity back into an editable one must clear the flag.
+
+### Employee API cache (`Shared/Employees/EmployeeApiClient`)
+
+`GetAllAsync` returns the whole employee list. With the `EmployeeDataCache` feature flag on (default and Production;
+off in `appsettings.Development/Test.json`) it is cached in `IMemoryCache`:
+
+- key `employee-api:all` for `EmployeeApi:CacheExpirationMinutes` (default 60); `EmployeeCacheRefresher` refreshes
+  it in the background every half of that;
+- a stale copy `employee-api:all:stale` kept 12 hours — if a fetch fails it is served with a warning; with no copy
+  the exception reaches the caller (`GetByIdAsync` catches it and returns `null`);
+- a static semaphore stops concurrent refreshes. With the flag off, the list is fetched once per request (the client is scoped).
+
+So calling `GetAllAsync` / `IEmployeeLookup` several times in one request is cheap — don't thread an already fetched
+list through services just to save a call.
+
+### Onboarding flow warnings come from one place
+
+Everything that says "this flow needs attention" uses `FlowWarnings.Build(flow, isCompleted, context)` with the
+context from `OnboardingFlowData.LoadWarningContext()`: the flow list/detail (`warnings` on `OnboardingFlowDto` via
+`OnboardingFlowMapper`, which the client also uses for the Flows page banner and row icons) and the Settings count
+via `IOnboardingFlowWarnings.CountFlowsWithWarningsAsync` (`Shared/Onboarding/`, implemented by
+`OnboardingFlowWarningsService`). Don't count warnings with a separate query — the Settings count once did, skipped a
+warning kind and disagreed with the banner (IPR-4047, IPR-4077). If the employee directory can't be read,
+`LoadWarningContext` logs a warning and flows show without warnings.
 
 ---
 

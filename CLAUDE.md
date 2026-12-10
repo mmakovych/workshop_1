@@ -40,6 +40,21 @@ Migrations are applied automatically on startup (`db.Database.MigrateAsync()` in
 seeds reference data via `LeoHrSeeder`. `<TreatWarningsAsErrors>`-style analysis is on
 (`CodeAnalysisTreatWarningsAsErrors`, `EnforceCodeStyleInBuild`) — a warning fails the build.
 
+**Upgrading .NET:** in the same change, move `Npgsql.EntityFrameworkCore.PostgreSQL`, `EFCore.NamingConventions`
+and `Microsoft.EntityFrameworkCore.Tools` to the matching major (Tools = EF Core version). A C# version ahead of
+EF Core fails only at run time: C# 14 binds `array.Contains(x)` to the span overload, which EF Core 9 can't
+translate (500s on Test until IPR-4093 moved to EF Core 10). On EF Core 10 arrays in `Contains` are fine — don't
+reintroduce the array-to-list workaround.
+
+### Backend integration tests (`LeoHR.Server.IntegrationTests/`)
+
+```bash
+dotnet test LeoHR.Server.IntegrationTests -p:ShouldRunNpmInstall=false   # the flag skips the client .esproj npm install
+```
+
+Locally the tests start Postgres with Testcontainers (Docker must be running). When `LEOHR_TEST_CONNECTION_STRING`
+is set, `LeoHrApiFactory` uses that database instead — that's how CI runs them.
+
 ### Frontend (`leohr.client/`)
 
 ```bash
@@ -52,7 +67,7 @@ npm test                          # Angular @angular/build:unit-test runner — 
 
 A husky `pre-commit` hook runs `lint-staged` (prettier + `eslint --fix` on staged files).
 
-There is no backend test project. There are no frontend tests yet.
+There are no frontend tests yet.
 
 ## Big-picture architecture
 
@@ -80,9 +95,15 @@ migration — see `LeoHR.Server/README.md`.
 ### Auth
 
 OIDC against Leobit IdentityServer (`test.identity.leobit.co` / `identity.leobit.co`). Client uses
-`angular-oauth2-oidc`; server uses JwtBearer (`AddLeoHRAuthentication`). Two authorization policies:
-`Policies.Default` (the default policy) and `Policies.Manage`. Controllers are `[Authorize]`; manage-only
-actions add `[Authorize(Policy = nameof(Policies.Manage))]`.
+`angular-oauth2-oidc`; server uses JwtBearer (`AddLeoHRAuthentication`). Policies live in
+`Shared/Extensions/Authentication/Policies.cs` and are registered in `Program.cs`:
+
+- `Default` (the default policy: signed in with a user id); `Integrations` (scope `leohr.integrations`, other apps).
+- `ManageRead` / `Manage` / `ManageAdmin` — read, write and admin on the `LeoHRManage` claim.
+- `OnboardingTasks` / `OnboardingWrite` / `OnboardingAdmin` — on the `LeoHROnboarding` claim; `OnboardingTasks` also
+  lets in users who are assignees of an onboarding task.
+
+Controllers are `[Authorize]`; an action that needs more adds `[Authorize(Policy = nameof(Policies.Xxx))]`.
 
 ### Backend — Vertical Slice Architecture
 
@@ -90,9 +111,8 @@ One folder per feature under `Features/`, one service per feature (methods, not 
 controllers, DTO validation via `DataAnnotations`. Slices never reference each other — see rule 3 below
 and `LeoHR.Server/README.md`.
 
-> The server README's section 11 ("throw domain-meaningful exceptions") is outdated. The codebase uses the
-> **FluentResults** Results pattern (rule 6 below): services return `Result`/`Result<T>`, controllers call
-> `.ToActionResult()` from `Shared/Extensions/ResultExtensions.cs`.
+Feature-specific gotchas (activity carry-over, Employee API cache, flow warnings, email recipients,
+integration events) are in `LeoHR.Server/README.md` — read the matching section before changing that area.
 
 ### Frontend structure
 
@@ -114,6 +134,10 @@ and `LeoHR.Server/README.md`.
 ### Deployment (GitLab CI, `.gitlab-ci.yml`)
 
 `develop` → build + deploy to Test (automatic). `master` → build + deploy to Production (manual gate).
+The `integration-test` job runs on every MR, `develop` and `master`; a failing test fails the pipeline. The MR
+is the gate: the Test deploy doesn't wait for it, the Production deploy does (`needs`). Runners can't run Docker,
+so the job uses a `postgres:16` service, not Testcontainers — don't add Docker-in-Docker or mount the Docker
+socket (needs a runner admin change and gives every job the host). No `retry:` on it, so flaky tests stay visible.
 `dotnet publish` runs the Angular build itself (via the `.esproj` project reference) and emits the SPA into
 `wwwroot/`, so a single ASP.NET process serves both the SPA and `/api`, reverse-proxied by Nginx on EC2.
 CI fails the build on `dotnet format --verify-no-changes`.
@@ -149,10 +173,12 @@ LeoHR.Server/
    - Write only your own entities. A write to another slice goes through a `Shared/` interface on a dedicated `<Purpose>Service` in the owning slice (e.g. `IPromotionActivities` → `PromotionActivitiesService`); wrap both saves in a transaction when they must land together.
    - Fix a violation in the MR that meets it.
 4. **`Shared/`** holds cross-cutting infra (DbContexts, email, auth, Employee API) and types used by 2+ slices. Entities live in `Models/Entities/`.
-5. **Register in `Program.cs`** as `AddScoped<IXxx, XxxService>()`. Never forward a `Shared/` interface with `GetRequiredService<…Service>()`.
-6. **Results, not exceptions:** services return `Result`/`Result<T>`; controllers call `.ToActionResult()`.
+5. **Register in `Program.cs`** as `AddScoped<IXxx, XxxService>()`. Never forward a `Shared/` interface with `GetRequiredService<…Service>()`. *(Existing exception, don't copy it: `IAppSettingsFeatureService` → `AppSettingsService` in `Program.cs`.)*
+6. **Results, not exceptions:** services return `Result`/`Result<T>`; controllers call `.ToActionResult()`, which picks the status code from the error type — the table is in `LeoHR.Server/README.md` §11. A duplicate is always `DuplicateResourceError` (409); don't add another conflict error class.
 7. **Audited entities inherit `BaseAuditableEntity`**; never set its fields by hand.
 8. **Comments:** one line for a non-obvious *why*. Never describe UI behaviour.
 9. **HR-editable seed data** goes in raw SQL in a migration's `Up()`, not `HasData` (a later seed change overwrites HR's edits). `HasData` is only for read-only lists.
-10. **API dates are UTC `DateTime`:** every date in a response is a `DateTime` in UTC (ISO 8601 with `Z`); the client converts it to local time for display. Don't return `DateOnly`.
-11. **List endpoints are paged:** take a filter model derived from `BaseFilterModel` (`PageNumber`, `PageSize`) `[FromQuery]` and return `PagedResult<T>` (`Shared/Models/Filter/`). Never return a bare `List<T>`.
+10. **API dates are UTC `DateTime` (new endpoints):** a date in a new response is a `DateTime` in UTC (ISO 8601 with `Z`); the client converts it to local time for display. Some existing DTOs return `DateOnly` (e.g. `EmployeeActivityDto.AccomplishedOn`) — leave them unless the ticket asks.
+11. **List endpoints are paged (new endpoints):** take a filter model derived from `BaseFilterModel` (`PageNumber`, `PageSize`) `[FromQuery]` and return `PagedResult<T>` (`Shared/Models/Filter/`). Several existing actions return a bare `List<T>` — don't rewrite them in passing.
+12. **Employee data is personal data (GDPR):** don't put names or emails in new log lines or error messages — log ids (`EmployeeId`) instead. Treat new endpoints, exports and logging as sensitive, and flag any change that widens which roles can see employee data. *(Known exception: `SmtpHttpClient` logs recipient addresses when a send fails.)*
+13. **"Today" in server filters is the client's date:** when the server filters or counts relative to today (Overdue, Due today), the client sends its local date as `today=yyyy-MM-dd` (e.g. `OnboardingTaskFilterModel.Today`); `DateOnly.FromDateTime(DateTime.UtcNow)` is only the fallback when it's missing. The row pills are computed from the browser's date, so the server's UTC date would disagree with them between ~00:00 and 03:00 Kyiv time.
